@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+transformers==4.52.4
+accelerate
+bitsandbytes
+huggingface-hub
+pyngrok
+requests
+pydantic

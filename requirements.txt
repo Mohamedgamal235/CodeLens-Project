@@ -1,0 +1,14 @@
+fastapi
+uvicorn[standard]
+python-multipart
+sqlalchemy
+networkx
+radon
+sentence-transformers
+faiss-cpu
+numpy
+python-dotenv
+python-pptx
+requests
+streamlit
+pandas
