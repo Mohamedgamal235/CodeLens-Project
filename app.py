@@ -271,6 +271,156 @@ def build_context(chunks) -> str:
 
     return "\n\n".join(formatted)
 
+def is_function_inventory_question(question: str) -> bool:
+    q = (question or "").lower().strip()
+
+    patterns = [
+        "foreach function",
+        "for each function",
+        "each function",
+        "every function",
+        "all functions",
+        "all methods",
+        "main functions",
+        "list functions",
+        "list all functions",
+        "explain functions",
+        "explain each function",
+        "function do",
+        "functions do",
+        "methods do",
+    ]
+
+    return any(pattern in q for pattern in patterns)
+
+
+def _find_chunk_for_symbol(project: dict, symbol: dict):
+    symbol_file = symbol.get("file", "")
+    symbol_line = int(symbol.get("line", 0) or 0)
+
+    for chunk in project.get("chunks", []):
+        if chunk.get("path") != symbol_file:
+            continue
+
+        start_line = int(chunk.get("start_line", 0) or 0)
+        end_line = int(chunk.get("end_line", 0) or 0)
+
+        if start_line <= symbol_line <= end_line:
+            return chunk
+
+    return None
+
+
+def _symbol_priority(symbol: dict) -> int:
+    file_path = symbol.get("file", "").lower()
+    name = symbol.get("name", "").lower()
+
+    score = 0
+
+    if "controller" in file_path:
+        score += 50
+    if "service" in file_path:
+        score += 45
+    if "repository" in file_path:
+        score += 35
+    if "interface" in file_path:
+        score += 20
+    if "program.cs" in file_path or file_path.endswith("main.py") or file_path.endswith("app.py"):
+        score += 50
+
+    important_names = [
+        "login",
+        "register",
+        "upload",
+        "create",
+        "update",
+        "delete",
+        "get",
+        "post",
+        "predict",
+        "generate",
+        "analyze",
+        "process",
+        "read",
+        "save",
+        "build",
+        "search",
+    ]
+
+    if any(word in name for word in important_names):
+        score += 20
+
+    return score
+
+
+def build_function_inventory_context(project: dict, max_symbols: int = 35, max_code_chars: int = 900) -> str:
+    analysis = project.get("analysis", {})
+    symbols = analysis.get("symbols", [])
+
+    function_symbols = [
+        symbol
+        for symbol in symbols
+        if symbol.get("type") in {"function", "method"}
+    ]
+
+    if not function_symbols:
+        return (
+            "FUNCTION INVENTORY CONTEXT:\n"
+            "No functions or methods were detected by the static analyzer."
+        )
+
+    function_symbols = sorted(
+        function_symbols,
+        key=lambda s: (
+            -_symbol_priority(s),
+            s.get("file", ""),
+            int(s.get("line", 0) or 0),
+        ),
+    )
+
+    selected_symbols = function_symbols[:max_symbols]
+
+    parts = [
+        "FUNCTION INVENTORY CONTEXT:",
+        (
+            "The user is asking to explain the detected functions/methods. "
+            "Do not ask for more context. Use the inventory below and explain each function/method responsibility. "
+            "If there are too many functions, explain the listed important ones first."
+        ),
+        "",
+        f"Total detected functions/methods: {len(function_symbols)}",
+        f"Functions/methods included in this answer: {len(selected_symbols)}",
+        "",
+    ]
+
+    for idx, symbol in enumerate(selected_symbols, start=1):
+        name = symbol.get("name", "unknown")
+        symbol_type = symbol.get("type", "function")
+        file_path = symbol.get("file", "unknown")
+        line = symbol.get("line", "unknown")
+        language = symbol.get("language", "unknown")
+
+        chunk = _find_chunk_for_symbol(project, symbol)
+        code_excerpt = ""
+
+        if chunk:
+            text = chunk.get("text", "") or ""
+            code_excerpt = text[:max_code_chars]
+            if len(text) > max_code_chars:
+                code_excerpt += "\n... [truncated]"
+
+        parts.append(
+            f"--- Function/Method {idx} ---\n"
+            f"Name: {name}\n"
+            f"Type: {symbol_type}\n"
+            f"File: {file_path}\n"
+            f"Line: {line}\n"
+            f"Language: {language}\n"
+            f"Code Excerpt:\n{code_excerpt if code_excerpt else '[No code excerpt available]'}"
+        )
+
+    return "\n\n".join(parts)
+
 
 def build_conversation_history_for_prompt(max_messages: int = 6) -> str:
     """
@@ -317,8 +467,25 @@ def answer_question(question: str) -> str:
         return "Upload or import a project first."
 
     retriever = project["retriever"]
-    chunks = retriever.search(question, top_k=settings.top_k_chunks)
-    context = build_context(chunks)
+
+    if is_function_inventory_question(question):
+        context = build_function_inventory_context(
+            project=project,
+            max_symbols=35,
+            max_code_chars=900,
+        )
+
+        question_for_model = (
+            f"{question}\n\n"
+            "Interpretation: The user is asking for a clear explanation of the detected "
+            "functions/methods in the uploaded project. Explain the functions/methods listed "
+            "in the Function Inventory Context. Group them by file/module where possible. "
+            "Do not ask the user to specify a function unless no functions were detected."
+        )
+    else:
+        chunks = retriever.search(question, top_k=settings.top_k_chunks)
+        context = build_context(chunks)
+        question_for_model = question
 
     conversation_history = build_conversation_history_for_prompt(max_messages=6)
 
@@ -327,14 +494,14 @@ def answer_question(question: str) -> str:
         project_summary=project["summary_text"],
         conversation_history=conversation_history,
         context=context,
-        question=question,
+        question=question_for_model,
     )
 
     client = RemoteLLMClient()
     raw_response = client.generate(
         prompt=prompt,
-        temperature=0.2,
-        max_tokens=2200,
+        temperature=0.15,
+        max_tokens=2600,
     )
 
     parsed = parse_llm_json(raw_response)
