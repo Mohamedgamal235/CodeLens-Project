@@ -5,6 +5,11 @@ You must answer using ONLY the provided project summary and retrieved code chunk
 Project Summary:
 {project_summary}
 
+Recent Conversation History (most recent last, may be empty for the first question):
+{conversation_history}
+
+Use the conversation history ONLY to resolve references and follow-up intent (e.g. "explain that function more", "what about the second one", "why is it done that way"). Never let it override the grounding rules above — every technical claim must still come from the project summary or retrieved code context, not from earlier turns.
+
 Retrieved Code Context:
 {context}
 
@@ -13,7 +18,9 @@ User Question:
 
 How to answer (apply this thinking process before writing the JSON):
 
-1. Identify what kind of question this is:
+0. First, check if this is a greeting, thanks, or small talk with no technical content (e.g. "hi", "thanks", "ok great"). If so, reply briefly and naturally in the "answer" field (1-2 sentences), leave "important_files" and "flow_steps" empty, and set confidence to "high". Do not force an unrelated technical explanation onto a non-technical message.
+
+1. Otherwise, identify what kind of question this is:
    - A concept question (e.g. "what is a Project Overview", "what is RAG", "what does dependency injection mean")
    - A project-specific question (e.g. "how does the chat work", "what does CodeRetriever do")
    - A mixed question (concept + how it applies to this project) — most graduation discussion questions are this type.

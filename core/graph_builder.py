@@ -1,22 +1,72 @@
 from pathlib import Path
 from typing import Dict, List, Any, Tuple
-import math
 
 import networkx as nx
 import plotly.graph_objects as go
 
 
 NODE_COLORS = {
-    "project": "#8B5CF6",
-    "module": "#06B6D4",
-    "file": "#22C55E",
-    "class": "#F59E0B",
-    "interface": "#F59E0B",
-    "record": "#F59E0B",
-    "enum": "#F59E0B",
-    "function": "#EF4444",
-    "method": "#EF4444",
+    "project": "#A78BFA",
+    "module": "#22D3EE",
+    "file": "#34D399",
+    "class": "#FBBF24",
+    "interface": "#FBBF24",
+    "record": "#FBBF24",
+    "enum": "#FBBF24",
+    "function": "#FB7185",
+    "method": "#FB7185",
     "import": "#94A3B8",
+}
+
+NODE_SYMBOLS = {
+    "project": "star",
+    "module": "diamond",
+    "file": "square",
+    "class": "circle",
+    "interface": "circle",
+    "record": "circle",
+    "enum": "circle",
+    "function": "circle",
+    "method": "circle",
+    "import": "triangle-up",
+}
+
+# Every node kind is bucketed into one of five architectural "layers" so the
+# resulting figure reads like a layered class/architecture diagram: Project
+# at the top, fanning down into Modules, Files, Classes & Functions, and
+# finally external Dependencies.
+KIND_TO_LAYER = {
+    "project": 0,
+    "module": 1,
+    "file": 2,
+    "class": 3,
+    "interface": 3,
+    "record": 3,
+    "enum": 3,
+    "function": 3,
+    "method": 3,
+    "import": 4,
+}
+
+LAYER_TITLES = {
+    0: "Project",
+    1: "Modules",
+    2: "Files",
+    3: "Classes & Functions",
+    4: "Dependencies",
+}
+
+LAYER_BAND_COLORS = {
+    0: "rgba(167,139,250,0.08)",
+    1: "rgba(34,211,238,0.07)",
+    2: "rgba(52,211,153,0.06)",
+    3: "rgba(251,191,36,0.06)",
+    4: "rgba(148,163,184,0.06)",
+}
+
+RELATION_STYLE = {
+    "contains": {"color": "#94A3B8", "dash": "solid"},
+    "imports": {"color": "#F59E0B", "dash": "dot"},
 }
 
 
@@ -153,87 +203,243 @@ def graph_stats(graph: nx.DiGraph) -> Dict[str, Any]:
     }
 
 
-def create_plotly_graph(graph: nx.DiGraph, max_nodes: int = 450) -> go.Figure:
+def _simplify_for_clarity(
+    graph: nx.DiGraph,
+    max_files: int = 16,
+    max_symbols_per_file: int = 3,
+    max_imports: int = 14,
+) -> Tuple[nx.DiGraph, bool]:
+    """Build a small, readable subgraph for the diagram itself.
+
+    The full analysis graph can have hundreds of nodes, which turns into an
+    unreadable hairball once rendered. Instead we pick a representative
+    top-down slice: the most substantial files first, then only the
+    modules/symbols/imports connected to those files, so every node shown
+    still connects cleanly through the layers (Project -> Modules -> Files
+    -> Classes & Functions -> Dependencies) with no dangling orphans.
+    """
+
+    if graph.number_of_nodes() == 0:
+        return graph, False
+
+    project_nodes = [n for n, d in graph.nodes(data=True) if d.get("kind") == "project"]
+    file_nodes = [n for n, d in graph.nodes(data=True) if d.get("kind") == "file"]
+
+    was_simplified = len(file_nodes) > max_files
+
+    ranked_files = sorted(
+        file_nodes,
+        key=lambda n: graph.degree(n),
+        reverse=True,
+    )[:max_files]
+    ranked_files_set = set(ranked_files)
+
+    keep_nodes = set(project_nodes) | ranked_files_set
+
+    # Modules that contain a kept file.
+    for module_node in [n for n, d in graph.nodes(data=True) if d.get("kind") == "module"]:
+        if any(graph.has_edge(module_node, f) for f in ranked_files_set):
+            keep_nodes.add(module_node)
+
+    # Symbols owned by a kept file, capped per file.
+    for file_node in ranked_files_set:
+        symbol_children = [
+            n for n in graph.successors(file_node)
+            if graph.nodes[n].get("kind") not in {"import"}
+        ]
+        for child in symbol_children[:max_symbols_per_file]:
+            keep_nodes.add(child)
+
+    # Imports used by kept files, capped globally, most-referenced first.
+    import_usage: Dict[str, int] = {}
+    for file_node in ranked_files_set:
+        for succ in graph.successors(file_node):
+            if graph.nodes[succ].get("kind") == "import":
+                import_usage[succ] = import_usage.get(succ, 0) + graph.in_degree(succ)
+
+    top_imports = sorted(import_usage.items(), key=lambda item: item[1], reverse=True)[:max_imports]
+    keep_nodes.update(node for node, _ in top_imports)
+
+    was_simplified = was_simplified or (graph.number_of_nodes() > len(keep_nodes))
+
+    subgraph = graph.subgraph(keep_nodes).copy()
+    return subgraph, was_simplified
+
+
+def create_plotly_graph(graph: nx.DiGraph, max_nodes: int = 60) -> go.Figure:
     if graph.number_of_nodes() == 0:
         return go.Figure()
 
-    if graph.number_of_nodes() > max_nodes:
-        nodes = list(graph.nodes())[:max_nodes]
-        graph = graph.subgraph(nodes).copy()
+    display_graph, was_simplified = _simplify_for_clarity(graph)
 
-    try:
-        pos = nx.spring_layout(graph, k=0.55, iterations=80, seed=42)
-    except Exception:
-        pos = nx.circular_layout(graph)
+    # Layout: assign each node to a horizontal layer band, then spread
+    # nodes within a layer vertically so the whole figure reads left-to-right
+    # like a layered architecture / class diagram.
+    layers: Dict[int, List[str]] = {0: [], 1: [], 2: [], 3: [], 4: []}
+    for node, data in display_graph.nodes(data=True):
+        layer = KIND_TO_LAYER.get(data.get("kind"), 3)
+        layers[layer].append(node)
 
-    edge_x = []
-    edge_y = []
-    edge_text = []
+    for layer_nodes in layers.values():
+        layer_nodes.sort(key=lambda n: display_graph.degree(n), reverse=True)
 
-    for source, target, data in graph.edges(data=True):
+    max_layer_count = max((len(nodes) for nodes in layers.values() if nodes), default=1)
+    layer_gap_x = 4.0
+    node_gap_y = 1.15
+    band_height = max(max_layer_count * node_gap_y, node_gap_y) + 1.4
+
+    pos: Dict[str, Tuple[float, float]] = {}
+    for layer_index, nodes in layers.items():
+        count = len(nodes)
+        if count == 0:
+            continue
+        total_height = (count - 1) * node_gap_y
+        start_y = total_height / 2
+        for i, node in enumerate(nodes):
+            x = layer_index * layer_gap_x
+            y = start_y - i * node_gap_y
+            pos[node] = (x, y)
+
+    # --- Layer background bands + titles -------------------------------------------------
+    shapes = []
+    band_annotations = []
+    for layer_index in sorted(layers.keys()):
+        if not layers[layer_index]:
+            continue
+        x = layer_index * layer_gap_x
+        shapes.append(
+            dict(
+                type="rect",
+                xref="x",
+                yref="paper",
+                x0=x - layer_gap_x / 2 + 0.15,
+                x1=x + layer_gap_x / 2 - 0.15,
+                y0=0,
+                y1=1,
+                fillcolor=LAYER_BAND_COLORS.get(layer_index, "rgba(148,163,184,0.05)"),
+                line=dict(width=0),
+                layer="below",
+            )
+        )
+        band_annotations.append(
+            dict(
+                x=x,
+                y=1.045,
+                xref="x",
+                yref="paper",
+                text=f"<b>{LAYER_TITLES.get(layer_index, '')}</b>",
+                showarrow=False,
+                font=dict(size=13, color="#E2E8F0"),
+                align="center",
+            )
+        )
+
+    # --- Directed edges as arrow annotations ----------------------------------------------
+    edge_annotations = []
+    for source, target, data in display_graph.edges(data=True):
+        if source not in pos or target not in pos:
+            continue
         x0, y0 = pos[source]
         x1, y1 = pos[target]
-        edge_x.extend([x0, x1, None])
-        edge_y.extend([y0, y1, None])
-        edge_text.append(data.get("relation", "related"))
+        relation = data.get("relation", "contains")
+        style = RELATION_STYLE.get(relation, RELATION_STYLE["contains"])
 
-    edge_trace = go.Scatter(
-        x=edge_x,
-        y=edge_y,
-        line=dict(width=0.7, color="#475569"),
-        hoverinfo="none",
-        mode="lines",
-    )
+        edge_annotations.append(
+            dict(
+                x=x1,
+                y=y1,
+                ax=x0,
+                ay=y0,
+                xref="x",
+                yref="y",
+                axref="x",
+                ayref="y",
+                showarrow=True,
+                arrowhead=2,
+                arrowsize=1,
+                arrowwidth=1.3,
+                arrowcolor=style["color"],
+                opacity=0.55,
+                standoff=10,
+                startstandoff=10,
+            )
+        )
 
-    node_x = []
-    node_y = []
-    node_text = []
-    node_labels = []
-    node_colors = []
-    node_sizes = []
-
-    degree_map = dict(graph.degree())
-    max_degree = max(degree_map.values()) if degree_map else 1
-
-    for node, data in graph.nodes(data=True):
-        x, y = pos[node]
+    # --- Node traces (one trace per kind so a legend is generated for free) --------------
+    node_traces = []
+    seen_kinds = []
+    for node, data in display_graph.nodes(data=True):
         kind = data.get("kind", "file")
-        degree = degree_map.get(node, 1)
-        size = 12 + 18 * math.sqrt(degree / max(max_degree, 1))
+        if kind not in seen_kinds:
+            seen_kinds.append(kind)
 
-        node_x.append(x)
-        node_y.append(y)
-        node_labels.append(_short_label(str(data.get("label", node)), 18))
-        node_text.append(data.get("title", str(node)))
-        node_colors.append(NODE_COLORS.get(kind, "#CBD5E1"))
-        node_sizes.append(size)
+    for kind in seen_kinds:
+        kind_nodes = [n for n, d in display_graph.nodes(data=True) if d.get("kind") == kind]
+        xs, ys, labels, hover = [], [], [], []
 
-    node_trace = go.Scatter(
-        x=node_x,
-        y=node_y,
-        mode="markers+text",
-        text=node_labels,
-        textposition="top center",
-        hovertext=node_text,
-        hoverinfo="text",
-        marker=dict(
-            color=node_colors,
-            size=node_sizes,
-            line=dict(width=1, color="#0F172A"),
-        ),
-        textfont=dict(size=10, color="#E5E7EB"),
-    )
+        for node in kind_nodes:
+            if node not in pos:
+                continue
+            x, y = pos[node]
+            data = display_graph.nodes[node]
+            xs.append(x)
+            ys.append(y)
+            labels.append(_short_label(str(data.get("label", node)), 20))
+            hover.append(data.get("title", str(node)))
 
-    figure = go.Figure(data=[edge_trace, node_trace])
+        node_traces.append(
+            go.Scatter(
+                x=xs,
+                y=ys,
+                mode="markers+text",
+                text=labels,
+                textposition="middle right",
+                textfont=dict(size=10, color="#E5E7EB"),
+                hovertext=hover,
+                hoverinfo="text",
+                name=kind.capitalize(),
+                marker=dict(
+                    color=NODE_COLORS.get(kind, "#CBD5E1"),
+                    size=22 if kind == "project" else 16,
+                    symbol=NODE_SYMBOLS.get(kind, "circle"),
+                    line=dict(width=1.4, color="#0F172A"),
+                ),
+            )
+        )
+
+    figure = go.Figure(data=node_traces)
+
     figure.update_layout(
-        showlegend=False,
+        showlegend=True,
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=-0.12,
+            xanchor="center",
+            x=0.5,
+            bgcolor="rgba(0,0,0,0)",
+            font=dict(size=11, color="#CBD5E1"),
+        ),
         hovermode="closest",
-        margin=dict(b=10, l=10, r=10, t=10),
+        margin=dict(b=40, l=20, r=20, t=45),
         height=680,
         paper_bgcolor="#000000",
         plot_bgcolor="#000000",
-        xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-        yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+        shapes=shapes,
+        annotations=band_annotations + edge_annotations,
+        xaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-1.2, 4 * layer_gap_x + 1.2]),
+        yaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-band_height / 2 - 0.6, band_height / 2 + 0.6]),
     )
+
+    if was_simplified:
+        figure.add_annotation(
+            x=0.5,
+            y=-0.19,
+            xref="paper",
+            yref="paper",
+            text="Showing the most representative nodes for clarity — see stats below for full counts.",
+            showarrow=False,
+            font=dict(size=10, color="#64748B"),
+        )
 
     return figure

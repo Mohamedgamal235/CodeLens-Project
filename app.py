@@ -272,6 +272,44 @@ def build_context(chunks) -> str:
     return "\n\n".join(formatted)
 
 
+def build_conversation_history_for_prompt(max_messages: int = 6) -> str:
+    """
+    Builds recent conversation history for follow-up questions.
+
+    Important:
+    - The current user question is excluded because it is already passed
+      separately as {question}.
+    - History is used only to resolve follow-up intent.
+    - The LLM prompt still forces every technical claim to come from the
+      retrieved project context.
+    """
+    messages = st.session_state.messages[:-1]
+
+    if not messages:
+        return "No previous conversation."
+
+    recent_messages = messages[-max_messages:]
+
+    lines = []
+    for message in recent_messages:
+        role = message.get("role", "unknown")
+        content = message.get("content", "")
+
+        if not content:
+            continue
+
+        content = str(content).strip()
+
+        # Keep the prompt compact so chat history does not consume the
+        # context window instead of the retrieved code.
+        if len(content) > 1200:
+            content = content[:1200] + "... [truncated]"
+
+        lines.append(f"{role.upper()}: {content}")
+
+    return "\n\n".join(lines) if lines else "No previous conversation."
+
+
 def answer_question(question: str) -> str:
     project = st.session_state.project
 
@@ -282,9 +320,12 @@ def answer_question(question: str) -> str:
     chunks = retriever.search(question, top_k=settings.top_k_chunks)
     context = build_context(chunks)
 
+    conversation_history = build_conversation_history_for_prompt(max_messages=6)
+
     prompt_template = load_prompt_template()
     prompt = prompt_template.format(
         project_summary=project["summary_text"],
+        conversation_history=conversation_history,
         context=context,
         question=question,
     )
@@ -293,7 +334,7 @@ def answer_question(question: str) -> str:
     raw_response = client.generate(
         prompt=prompt,
         temperature=0.2,
-        max_tokens=2000,
+        max_tokens=2200,
     )
 
     parsed = parse_llm_json(raw_response)
@@ -374,6 +415,7 @@ def render_plus_menu() -> None:
         st.markdown("### Actions")
 
         graph_disabled = st.session_state.project is None
+
         if st.button("Load Graph", disabled=graph_disabled, use_container_width=True):
             st.session_state.show_graph = not st.session_state.show_graph
             st.rerun()

@@ -162,7 +162,7 @@ def get_settings() -> AppSettings:
         generated_slides_dir=GENERATED_SLIDES_DIR,
         max_project_size_mb=int(os.getenv("MAX_PROJECT_SIZE_MB", "100")),
         max_file_read_mb=int(os.getenv("MAX_FILE_READ_MB", "1")),
-        top_k_chunks=int(os.getenv("TOP_K_CHUNKS", "6")),
+        top_k_chunks=int(os.getenv("TOP_K_CHUNKS", "8")),
         embedding_model=os.getenv("CODELENS_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2").strip(),
         remote_llm_url=os.getenv("CODELENS_REMOTE_LLM_URL", "").strip(),
         remote_llm_api_key=os.getenv("CODELENS_REMOTE_LLM_API_KEY", "secret123").strip(),

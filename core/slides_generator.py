@@ -305,12 +305,78 @@ def build_default_slides(project: Dict[str, Any]) -> List[Slide]:
     ]
 
 
+# >>> NEW: picks the most representative real code chunks (entry points first,
+# then files richest in classes/functions) so the LLM has real code to ground on.
+def _select_priority_chunks(
+    chunks: List[Dict[str, Any]],
+    analysis: Dict[str, Any],
+    max_chunks: int = 14,          # >>> TOKEN KNOB #1: how many files/chunks go into the prompt
+) -> List[Dict[str, Any]]:
+    entry_points = set(analysis.get("entry_points", []))
+
+    def priority_key(chunk: Dict[str, Any]):
+        path = chunk.get("path", "")
+        symbol_count = len(chunk.get("symbols", []))
+        is_entry = 0 if path in entry_points else 1
+        return (is_entry, -symbol_count)
+
+    sorted_chunks = sorted(chunks, key=priority_key)
+
+    seen_paths = set()
+    selected = []
+
+    for chunk in sorted_chunks:
+        path = chunk.get("path", "")
+        if path in seen_paths and len(selected) >= max_chunks // 2:
+            continue
+        seen_paths.add(path)
+        selected.append(chunk)
+        if len(selected) >= max_chunks:
+            break
+
+    return selected
+
+
+# >>> NEW: turns the selected chunks into a compact, readable text block
+# that gets embedded into the payload sent to the LLM.
+def _build_code_context(
+    chunks: List[Dict[str, Any]],
+    analysis: Dict[str, Any],
+    max_chars_per_chunk: int = 700,   # >>> TOKEN KNOB #2: how much code per file is included
+) -> str:
+    if not chunks:
+        return "No code chunks available."
+
+    selected = _select_priority_chunks(chunks, analysis)
+    parts = []
+
+    for idx, chunk in enumerate(selected, start=1):
+        path = chunk.get("path", "unknown")
+        language = chunk.get("language", "unknown")
+        symbols = ", ".join(
+            symbol.get("name", "") for symbol in chunk.get("symbols", [])[:8]
+        ) or "none"
+        text = (chunk.get("text", "") or "")[:max_chars_per_chunk]
+
+        parts.append(
+            f"--- File {idx}: {path} ({language}) ---\n"
+            f"Key symbols: {symbols}\n"
+            f"Code excerpt:\n{text}"
+        )
+
+    return "\n\n".join(parts)
+
+
 def build_slides_prompt(project: Dict[str, Any]) -> str:
     prompt_path = Path("prompts") / "slides_prompt.txt"
     template = prompt_path.read_text(encoding="utf-8")
 
     analysis = project.get("analysis", {})
     graph_stats = project.get("graph_stats", {})
+    chunks = project.get("chunks", [])
+
+    # >>> NEW: build real code context and include it in the payload
+    code_context = _build_code_context(chunks, analysis)
 
     payload = {
         "project_name": project.get("project_name"),
@@ -321,7 +387,8 @@ def build_slides_prompt(project: Dict[str, Any]) -> str:
         "dependency_files": analysis.get("dependency_files", []),
         "symbols_by_type": analysis.get("symbols_by_type", {}),
         "graph_stats": graph_stats,
-        "chunks_count": len(project.get("chunks", [])),
+        "chunks_count": len(chunks),
+        "code_context": code_context,   # >>> NEW field
     }
 
     payload_text = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -376,72 +443,245 @@ def generate_slides(project: Dict[str, Any], llm_client: Optional[Any] = None) -
         raw_text = llm_client.generate(
             prompt=prompt,
             temperature=0.2,
-            max_tokens=3000,
+            max_tokens=4500,   
         )
         return parse_slides_json(raw_text), None
     except Exception as exc:
         return build_default_slides(project), f"LLM slide generation failed. Used fallback slides. Error: {exc}"
 
 
-def _add_textbox(slide, left, top, width, height, text, font_size=18, bold=False, color=(30, 41, 59)):
+# ---------------------------------------------------------------------------
+# Visual theme — a "Gamma-style" professional palette: an indigo/violet ->
+# cyan gradient identity, generous whitespace, colored accent chips per
+# section, and consistent card-like structure across every slide.
+# ---------------------------------------------------------------------------
+from pptx.enum.shapes import MSO_SHAPE
+from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+from pptx.oxml.ns import qn
+
+THEME = {
+    "primary": RGBColor(0x63, 0x66, 0xF1),        # indigo
+    "primary_dark": RGBColor(0x4F, 0x46, 0xE5),
+    "accent": RGBColor(0x06, 0xB6, 0xD4),          # cyan
+    "dark_text": RGBColor(0x0F, 0x17, 0x2A),       # slate-900
+    "muted_text": RGBColor(0x47, 0x55, 0x69),      # slate-600
+    "light_muted": RGBColor(0x94, 0xA3, 0xB8),     # slate-400
+    "surface": RGBColor(0xFF, 0xFF, 0xFF),
+    "surface_alt": RGBColor(0xF8, 0xFA, 0xFC),     # slate-50
+    "card_border": RGBColor(0xE2, 0xE8, 0xF0),     # slate-200
+    "dark_panel": RGBColor(0x0F, 0x17, 0x2A),      # slate-900 (title slide bg)
+}
+
+SECTION_PALETTE = [
+    RGBColor(0x63, 0x66, 0xF1),  # indigo
+    RGBColor(0x06, 0xB6, 0xD4),  # cyan
+    RGBColor(0xF5, 0x9E, 0x0B),  # amber
+    RGBColor(0x10, 0xB9, 0x81),  # emerald
+]
+
+
+def _set_gradient(shape, start_rgb: RGBColor, end_rgb: RGBColor, angle: float = 45.0) -> None:
+    fill = shape.fill
+    fill.gradient()
+    stops = fill.gradient_stops
+    stops[0].position = 0.0
+    stops[0].color.rgb = start_rgb
+    stops[1].position = 1.0
+    stops[1].color.rgb = end_rgb
+    try:
+        fill.gradient_angle = angle
+    except Exception:
+        pass
+
+
+def _add_rect(slide, left, top, width, height, color: RGBColor, shape_type=MSO_SHAPE.RECTANGLE, line=False):
+    shape = slide.shapes.add_shape(shape_type, left, top, width, height)
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = color
+    if line:
+        shape.line.color.rgb = color
+        shape.line.width = Pt(0.5)
+    else:
+        shape.line.fill.background()
+    shape.shadow.inherit = False
+    return shape
+
+
+def _add_textbox(slide, left, top, width, height, text, font_size=18, bold=False,
+                  color=(30, 41, 59), align=PP_ALIGN.LEFT, font_name="Calibri", italic=False):
     box = slide.shapes.add_textbox(left, top, width, height)
     text_frame = box.text_frame
     text_frame.clear()
     text_frame.word_wrap = True
 
     paragraph = text_frame.paragraphs[0]
+    paragraph.alignment = align
     paragraph.text = text
     paragraph.font.size = Pt(font_size)
     paragraph.font.bold = bold
-    paragraph.font.color.rgb = RGBColor(*color)
+    paragraph.font.italic = italic
+    paragraph.font.name = font_name
+    if isinstance(color, RGBColor):
+        paragraph.font.color.rgb = color
+    else:
+        paragraph.font.color.rgb = RGBColor(*color)
 
     return box
 
 
-def _add_section(slide, heading: str, items: List[str], top: float) -> float:
-    left = Inches(0.75)
-    width = Inches(11.85)
+def _add_section_card(slide, heading: str, items: List[str], top: float, accent: RGBColor) -> float:
+    """Renders one section as a Gamma-style card: a small colored heading
+    chip followed by cleanly bulleted items with matching colored markers."""
+
+    left = Inches(0.85)
+    width = Inches(11.6)
 
     if heading:
-        _add_textbox(
-            slide,
-            left,
-            Inches(top),
-            width,
-            Inches(0.32),
-            heading,
-            font_size=17,
-            bold=True,
-            color=(15, 23, 42),
+        chip_width = Inches(min(3.4, 0.55 + 0.11 * len(heading)))
+        chip = _add_rect(
+            slide, left, Inches(top), chip_width, Inches(0.32),
+            accent, shape_type=MSO_SHAPE.ROUNDED_RECTANGLE,
         )
-        top += 0.36
+        try:
+            chip.adjustments[0] = 0.5
+        except Exception:
+            pass
+        tf = chip.text_frame
+        tf.word_wrap = False
+        tf.margin_left = Pt(10)
+        tf.margin_right = Pt(10)
+        tf.margin_top = Pt(2)
+        tf.margin_bottom = Pt(2)
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        p = tf.paragraphs[0]
+        p.text = heading.upper()
+        p.font.size = Pt(11.5)
+        p.font.bold = True
+        p.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+        p.font.name = "Calibri"
+        top += 0.46
 
-    box = slide.shapes.add_textbox(
-        left + Inches(0.15),
-        Inches(top),
-        width - Inches(0.2),
-        Inches(1.1),
-    )
-
+    box = slide.shapes.add_textbox(left, Inches(top), width, Inches(1.4))
     text_frame = box.text_frame
     text_frame.clear()
     text_frame.word_wrap = True
 
     for idx, item in enumerate(items):
-        if idx == 0:
-            paragraph = text_frame.paragraphs[0]
-        else:
-            paragraph = text_frame.add_paragraph()
+        paragraph = text_frame.paragraphs[0] if idx == 0 else text_frame.add_paragraph()
+        paragraph.space_after = Pt(6)
 
-        paragraph.text = str(item)
-        paragraph.level = 0
-        paragraph.font.size = Pt(15)
-        paragraph.font.color.rgb = RGBColor(51, 65, 85)
+        bullet_run = paragraph.add_run()
+        bullet_run.text = "\u25B8  "
+        bullet_run.font.size = Pt(14)
+        bullet_run.font.bold = True
+        bullet_run.font.color.rgb = accent
+
+        text_run = paragraph.add_run()
+        text_run.text = str(item)
+        text_run.font.size = Pt(14.5)
+        text_run.font.color.rgb = THEME["muted_text"]
+        text_run.font.name = "Calibri"
 
     lines_count = max(len(items), 1)
-    top += 0.30 + min(1.25, lines_count * 0.25)
+    top += 0.28 + min(1.35, lines_count * 0.30)
 
     return top
+
+
+def _add_footer(slide, page_number: int, total_pages: int, project_name: str, slide_width) -> None:
+    # Thin rule above the footer.
+    _add_rect(slide, Inches(0.6), Inches(7.05), slide_width - Inches(1.2), Pt(1.1), THEME["card_border"])
+
+    _add_textbox(
+        slide, Inches(0.6), Inches(7.1), Inches(6), Inches(0.3),
+        project_name, font_size=10, color=THEME["light_muted"], font_name="Calibri",
+    )
+
+    badge = _add_rect(
+        slide, slide_width - Inches(1.1), Inches(7.02), Inches(0.5), Inches(0.32),
+        THEME["primary"], shape_type=MSO_SHAPE.ROUNDED_RECTANGLE,
+    )
+    try:
+        badge.adjustments[0] = 0.5
+    except Exception:
+        pass
+    tf = badge.text_frame
+    tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+    p = tf.paragraphs[0]
+    p.alignment = PP_ALIGN.CENTER
+    p.text = f"{page_number:02d}/{total_pages:02d}"
+    p.font.size = Pt(10)
+    p.font.bold = True
+    p.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+
+
+def _apply_shape_alpha(shape, alpha_percent: int) -> None:
+    """Best-effort transparency for a solid-filled autoshape (pptx has no
+    high-level alpha API), used for the soft decorative circles."""
+    try:
+        solid_fill = shape.fill._xPr.find(qn('a:solidFill'))
+        color_el = solid_fill.find(qn('a:srgbClr'))
+        alpha_el = color_el.makeelement(qn('a:alpha'), {'val': str(alpha_percent * 1000)})
+        color_el.append(alpha_el)
+    except Exception:
+        pass
+
+
+def _build_title_slide(prs, slide_data: Slide, project_name: str, slide_width, slide_height) -> None:
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+
+    bg = _add_rect(slide, 0, 0, slide_width, slide_height, THEME["dark_panel"])
+    _set_gradient(bg, RGBColor(0x1E, 0x1B, 0x4B), RGBColor(0x0B, 0x25, 0x36), angle=115.0)
+
+    # Decorative floating accent shapes for depth, Gamma-style.
+    circle1 = _add_rect(
+        slide, slide_width - Inches(3.6), Inches(-1.6), Inches(5.4), Inches(5.4),
+        THEME["accent"], shape_type=MSO_SHAPE.OVAL,
+    )
+    _apply_shape_alpha(circle1, 18)
+
+    circle2 = _add_rect(
+        slide, Inches(-2.0), slide_height - Inches(2.6), Inches(4.6), Inches(4.6),
+        THEME["primary"], shape_type=MSO_SHAPE.OVAL,
+    )
+    _apply_shape_alpha(circle2, 22)
+
+    # Small kicker pill.
+    pill = _add_rect(
+        slide, Inches(0.9), Inches(1.55), Inches(2.15), Inches(0.4),
+        THEME["accent"], shape_type=MSO_SHAPE.ROUNDED_RECTANGLE,
+    )
+    try:
+        pill.adjustments[0] = 0.5
+    except Exception:
+        pass
+    tf = pill.text_frame
+    tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+    p = tf.paragraphs[0]
+    p.alignment = PP_ALIGN.CENTER
+    p.text = "GENERATED BY CODELENS"
+    p.font.size = Pt(10.5)
+    p.font.bold = True
+    p.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+
+    _add_textbox(
+        slide, Inches(0.85), Inches(2.25), Inches(10.5), Inches(2.0),
+        slide_data.get("title", project_name), font_size=44, bold=True,
+        color=RGBColor(0xFF, 0xFF, 0xFF), font_name="Calibri",
+    )
+
+    _add_rect(slide, Inches(0.9), Inches(3.35), Inches(0.9), Pt(4), THEME["accent"])
+
+    subtitle = slide_data.get("subtitle", project_name)
+    _add_textbox(
+        slide, Inches(0.9), Inches(3.55), Inches(9.5), Inches(0.6),
+        subtitle, font_size=19, color=RGBColor(0xCB, 0xD5, 0xE1), font_name="Calibri",
+    )
+
+    presentation = slide_data.get("presentation", "")
+    if presentation:
+        notes = slide.notes_slide.notes_text_frame
+        notes.text = presentation
 
 
 def create_pptx(slides: List[Slide], project_name: str) -> Path:
@@ -452,48 +692,72 @@ def create_pptx(slides: List[Slide], project_name: str) -> Path:
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
+    slide_width, slide_height = prs.slide_width, prs.slide_height
+
+    total_pages = len(slides)
 
     for idx, slide_data in enumerate(slides, start=1):
+        if idx == 1:
+            _build_title_slide(prs, slide_data, project_name, slide_width, slide_height)
+            continue
+
         slide = prs.slides.add_slide(prs.slide_layouts[6])
 
-        title = f"Slide {idx} – {slide_data.get('title', 'Untitled')}"
+        # Base surface + subtle top gradient rule (brand identity strip).
+        _add_rect(slide, 0, 0, slide_width, slide_height, THEME["surface"])
+        top_rule = _add_rect(slide, 0, 0, slide_width, Pt(6), THEME["primary"])
+        _set_gradient(top_rule, THEME["primary"], THEME["accent"], angle=0.0)
+
+        # Left accent bar for visual rhythm.
+        _add_rect(slide, 0, Pt(6), Inches(0.16), slide_height - Pt(6), THEME["accent"])
+
+        title = slide_data.get("title", "Untitled")
         subtitle = slide_data.get("subtitle", "")
 
+        # Small numbered kicker.
+        kicker = _add_rect(
+            slide, Inches(0.85), Inches(0.4), Inches(0.55), Inches(0.42),
+            THEME["primary"], shape_type=MSO_SHAPE.ROUNDED_RECTANGLE,
+        )
+        try:
+            kicker.adjustments[0] = 0.35
+        except Exception:
+            pass
+        tf = kicker.text_frame
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        p = tf.paragraphs[0]
+        p.alignment = PP_ALIGN.CENTER
+        p.text = f"{idx - 1:02d}"
+        p.font.size = Pt(15)
+        p.font.bold = True
+        p.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+
         _add_textbox(
-            slide,
-            Inches(0.6),
-            Inches(0.35),
-            Inches(12.2),
-            Inches(0.55),
-            title,
-            font_size=28,
-            bold=True,
-            color=(15, 23, 42),
+            slide, Inches(1.6), Inches(0.32), Inches(10.6), Inches(0.55),
+            title, font_size=26, bold=True, color=THEME["dark_text"], font_name="Calibri",
         )
 
         if subtitle:
             _add_textbox(
-                slide,
-                Inches(0.65),
-                Inches(0.95),
-                Inches(12),
-                Inches(0.35),
-                subtitle,
-                font_size=16,
-                bold=False,
-                color=(71, 85, 105),
+                slide, Inches(1.62), Inches(0.86), Inches(10.6), Inches(0.35),
+                subtitle, font_size=14.5, color=THEME["light_muted"],
+                font_name="Calibri", italic=True,
             )
 
-        top = 1.45
+        top = 1.5
 
-        for section in slide_data.get("sections", [])[:4]:
+        sections = slide_data.get("sections", [])[:4]
+        for section_idx, section in enumerate(sections):
             heading = section.get("heading", "")
             items = section.get("items", [])[:7]
-            top = _add_section(slide, heading, items, top)
-            top += 0.12
+            accent = SECTION_PALETTE[section_idx % len(SECTION_PALETTE)]
+            top = _add_section_card(slide, heading, items, top, accent)
+            top += 0.14
 
-            if top > 6.35:
+            if top > 6.55:
                 break
+
+        _add_footer(slide, idx, total_pages, project_name, slide_width)
 
         presentation = slide_data.get("presentation", "")
         if presentation:
