@@ -1,0 +1,17 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+.env
+
+data/
+*.zip
+*.sqlite
+*.db
+
+.DS_Store
+.idea/
+.vscode/
+
+.kaggle/
