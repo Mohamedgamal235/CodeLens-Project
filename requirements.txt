@@ -1,0 +1,17 @@
+fastapi
+uvicorn
+python-multipart
+requests
+python-dotenv
+numpy
+networkx
+plotly
+langchain
+langchain-community
+langchain-chroma
+chromadb
+sentence-transformers
+pydantic
+python-pptx
+manim
+streamlit
